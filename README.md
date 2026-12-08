@@ -115,3 +115,18 @@ Fleet backups run every 24 hours by default and retain 7 archives per bot. Confi
 Admins can assign a time-limited plan with `/fleetadmin plan USER_ID BOT_COUNT DAYS`; it updates the account's bot limit and expiry. `/fleetadmin limit USER_ID COUNT` changes only the limit. **Payment collection and automatic renewal are not connected**: integrate a payment provider and call the plan assignment only after verifying a signed payment webhook. Do not trust a client-side payment success redirect.
 
 Security note: uploaded customer code can still exfiltrate data or abuse network access unless the worker is isolated. Use a dedicated Docker-capable worker host, non-root execution, restricted egress, persistent volumes, and monitoring. Do not expose the Docker daemon/socket to customers. The current subprocess mode is for trusted development only.
+
+
+## Editing files and environment inside Telegram (new)
+
+* **✏️ Edit** (in 📁 My Files, File Info, after an upload, or `/edit [file]`): the bot shows the current code (or sends it as a file when it is long). Send the **complete new code** as a pasted message *or* as a file. It replaces the file, deletes your message, saves to the cloud and restarts the bot if it was running. Long pastes that Telegram splits into several messages are joined automatically.
+  * Python, JSON and JavaScript are syntax-checked first; a broken file is rejected and the old one stays.
+  * The previous version is kept (last 5) -> **↩️ Undo**. Files up to 300 KB can be edited this way.
+* **🔐 Environment** (main menu, `/env`): masked list of your variables, **Show/copy** (hides itself after 90 s), **Replace all**, **Add / change keys** (`-KEY` removes one), **Clear all**. Your message with the secrets is deleted immediately, values are never echoed back, and running bots restart to pick the new values up.
+* `/cancel` leaves any edit.
+
+## Stop / restart reliability (fixed)
+
+Scripts now start in their own process group. **Stop** kills the script, everything it started, and anything that ignores the stop signal, then also sweeps leftovers (e.g. after a host restart). Stop works even when the bot has no running entry any more. A script that crashes within ~2.5 s of starting is reported with its last log lines instead of "started". On host shutdown all scripts are stopped cleanly and start again after the restart.
+
+Tests: `python -m pytest tests` (needs psutil, python-dotenv, pytest; node is optional).

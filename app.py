@@ -27,6 +27,7 @@ from dotenv import load_dotenv, dotenv_values
 from persistence import Persistence
 from customer_dbs import CustomerDBs, load_servers_from_env, LABELS, EMOJI
 from bot_fleet import BotFleet, FleetError
+import hosting_tools as ht
 
 load_dotenv()
 
@@ -333,7 +334,8 @@ def get_main_keyboard(user_id):
          InlineKeyboardButton(text="⚡ Bot Speed", callback_data="bot_speed")],
         [InlineKeyboardButton(text="💾 My Backup", callback_data="my_backup"),
          InlineKeyboardButton(text="🗄️ My Database", callback_data="my_database")],
-        [InlineKeyboardButton(text="🖥️ Terminal", callback_data="terminal_help")],
+        [InlineKeyboardButton(text="🖥️ Terminal", callback_data="terminal_help"),
+         InlineKeyboardButton(text="🔐 Environment", callback_data="env_menu")],
     ]
     if user_id in admin_ids:
         rows.append([InlineKeyboardButton(text="📊 My Stats", callback_data="statistics"),
@@ -528,11 +530,14 @@ Upload your first file to get started! 🚀
                 first,
                 InlineKeyboardButton(text=f"{star}", callback_data=f"toggle_fav:{file_name}")
             ])
-            buttons.append([
-                InlineKeyboardButton(text=f"ℹ️ Info {file_name[:15]}", callback_data=f"file_info:{file_name}"),
-                InlineKeyboardButton(text=f"🗑️ Delete", callback_data=f"delete_file:{file_name}")
-            ])
+            row2 = [InlineKeyboardButton(text=f"ℹ️ Info {file_name[:15]}", callback_data=f"file_info:{file_name}")]
+            if ht.is_editable(file_name):
+                row2.append(InlineKeyboardButton(text="✏️ Edit", callback_data=f"ef:{ht.file_id(file_name)}"))
+            row2.append(InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{file_name}"))
+            buttons.append(row2)
         
+        buttons.append([InlineKeyboardButton(text="🔐 Environment (.env)", callback_data="env_menu"),
+                        InlineKeyboardButton(text="📤 Upload", callback_data="upload_file")])
         buttons.append([InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")])
         back_keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
     
@@ -936,6 +941,8 @@ async def callback_file_info(callback: types.CallbackQuery):
                               callback_data=(f"stop_script:{user_id}_{file_name}" if _is_running(user_id, file_name)
                                              else f"run_script:{file_name}")),
          InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{file_name}")],
+        *([[InlineKeyboardButton(text="✏️ Edit code", callback_data=f"ef:{ht.file_id(file_name)}")]]
+          if ht.is_editable(file_name) else []),
         [InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
          InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")]
     ])
@@ -984,6 +991,395 @@ def _stage_keyboard(user_id):
     rows.append([InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
                  InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+# ---------- in-chat editor: change code and .env without re-uploading ----------
+# Flow: tap ✏️ Edit -> the bot shows the current code -> you paste/send the NEW full code -> it replaces the file,
+# deletes your message, saves to the cloud and restarts the bot if it was running. Same for the .env.
+pending_edit = {}          # user_id -> {'kind', 'name', 'ts', 'parts', 'msgs', 'task'}
+EDIT_WAIT_SECONDS = 900
+EDIT_COLLECT_SECONDS = 1.8     # Telegram splits long pasted code into several messages: wait for the last one
+ENV_SHOW_SECONDS = 90
+
+def _edit_state(user_id):
+    st = pending_edit.get(user_id)
+    if st and time.time() - st['ts'] > EDIT_WAIT_SECONDS:
+        pending_edit.pop(user_id, None)
+        return None
+    return st
+
+def _arm_edit(user_id, kind, name=''):
+    old = pending_edit.pop(user_id, None)
+    if old and old.get('task'):
+        old['task'].cancel()
+    pending_names.pop(user_id, None)
+    pending_edit[user_id] = {'kind': kind, 'name': name, 'ts': time.time(), 'parts': [], 'msgs': [], 'task': None}
+
+def _cancel_kb(back_cb="check_files"):
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Cancel", callback_data="ef_cancel"),
+                                                  InlineKeyboardButton(text="📁 My Files", callback_data=back_cb)]])
+
+async def _try_delete(chat_id, message_id):
+    try:
+        await bot.delete_message(chat_id, message_id)
+    except Exception:
+        pass
+
+async def _delete_later(chat_id, message_id, seconds):
+    await asyncio.sleep(seconds)
+    await _try_delete(chat_id, message_id)
+
+def _editable_files(user_id):
+    folder = UPLOAD_BOTS_DIR / str(user_id)
+    out = []
+    try:
+        for e in sorted(os.scandir(folder), key=lambda e: e.name.lower()):
+            if e.is_file() and ht.is_editable(e.name) and e.name != '.env' and e.stat().st_size <= ht.MAX_EDIT_BYTES:
+                out.append(e.name)
+    except FileNotFoundError:
+        pass
+    return out
+
+def _after_edit_kb(user_id, name, running):
+    fid = ht.file_id(name)
+    first = []
+    if name.lower().endswith(('.py', '.js')):
+        first.append(InlineKeyboardButton(text="🔄 Restart" if running else "🚀 Start",
+                                          callback_data=f"deploy:{name}"))
+        first.append(InlineKeyboardButton(text="📋 Output", callback_data=f"view_log:{name}"))
+    rows = [first] if first else []
+    rows.append([InlineKeyboardButton(text="✏️ Edit again", callback_data=f"ef:{fid}"),
+                 InlineKeyboardButton(text="↩️ Undo", callback_data=f"ef_undo:{fid}")])
+    rows.append([InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
+                 InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+async def _begin_edit(chat_id, user_id, name):
+    folder = UPLOAD_BOTS_DIR / str(user_id)
+    path = ht.safe_child(folder, name)
+    if path is None or not path.is_file():
+        await bot.send_message(chat_id, "❌ File not found.")
+        return
+    if not ht.is_editable(name):
+        await bot.send_message(chat_id, "❌ That file type cannot be edited here (only text/code files).")
+        return
+    if path.stat().st_size > ht.MAX_EDIT_BYTES:
+        await bot.send_message(chat_id, f"❌ That file is too big to edit in chat (max {ht.MAX_EDIT_BYTES // 1000} KB). "
+                                        "Upload the new version as a file instead.")
+        return
+    text = path.read_text(encoding='utf-8', errors='replace')
+    _arm_edit(user_id, 'file', name)
+    shown = html.escape(text)
+    if len(shown) <= 3300:
+        await bot.send_message(chat_id, f"📄 <b>Current {html.escape(name)}</b>\n<pre>{shown or '(empty)'}</pre>",
+                               parse_mode="HTML")
+    else:
+        await bot.send_document(chat_id, FSInputFile(path, filename=name),
+                                caption=f"📄 Current {name} ({len(text.splitlines())} lines). Open it, copy, change, paste back.")
+    await bot.send_message(
+        chat_id,
+        f"✏️ <b>Editing</b> <code>{html.escape(name)}</code>\n\n"
+        "Send the <b>complete new code</b> now:\n"
+        "• paste it as a message, <b>or</b> send it as a file\n"
+        "• it replaces the whole file, then your message is deleted\n"
+        "• a running bot is restarted automatically\n"
+        "• broken Python/JSON/JS is rejected, so you cannot break the file by accident\n\n"
+        "<i>Long code is split by Telegram into several messages, I join them for you.</i>",
+        reply_markup=_cancel_kb(), parse_mode="HTML")
+
+async def _apply_file_edit(chat_id, user_id, name, text):
+    folder = UPLOAD_BOTS_DIR / str(user_id)
+    path = ht.safe_child(folder, name)
+    if path is None or not path.exists():
+        await bot.send_message(chat_id, "❌ That file no longer exists.")
+        return
+    text = ht.normalize_text(text)
+    problem = None
+    if len(text.encode('utf-8')) > ht.MAX_EDIT_BYTES:
+        problem = f"That is too big for chat editing (max {ht.MAX_EDIT_BYTES // 1000} KB). Upload it as a file instead."
+    elif TOKEN and TOKEN in text:
+        problem = "It contains the hosting bot's own token. Use a different bot token in your script."
+    else:
+        ok, err = await asyncio.to_thread(ht.validate_source, name, text)
+        if not ok:
+            problem = f"Syntax error, nothing was changed:\n<pre>{html.escape(err)}</pre>"
+    if problem:
+        _arm_edit(user_id, 'file', name)           # stay in edit mode so they can just send the fixed version
+        await bot.send_message(chat_id, f"❌ <b>Not saved.</b> {problem if problem.startswith('Syntax') else html.escape(problem)}"
+                                        "\n\nSend the corrected full code, or cancel.",
+                               reply_markup=_cancel_kb(), parse_mode="HTML")
+        return
+    await asyncio.to_thread(ht.save_with_history, folder, name, text)
+    await _persist_now(user_id)
+    key = f"{user_id}_{name}"
+    running = _is_running(user_id, name)
+    note = ""
+    if running:
+        ok = await _restart_script(user_id, name)
+        note = "\n♻️ Restarted with the new code." if ok else \
+               "\n⚠️ It was restarted but stopped again - check 📋 Output."
+    lines = text.count('\n')
+    await bot.send_message(
+        chat_id,
+        f"✅ <b>{html.escape(name)}</b> updated ({lines} lines, {len(text.encode('utf-8')) / 1024:.1f} KB). "
+        f"Your message was deleted and the file is saved in the cloud.{note}"
+        + ("" if running or not name.lower().endswith(('.py', '.js')) else "\nTap <b>Start</b> to run it."),
+        reply_markup=_after_edit_kb(user_id, name, running and key in bot_scripts), parse_mode="HTML")
+
+def _read_env_dict(user_id):
+    path = UPLOAD_BOTS_DIR / str(user_id) / '.env'
+    if not path.is_file():
+        return {}
+    clean, _ = ht.parse_env_text(path.read_text(encoding='utf-8', errors='replace'), (), None)
+    return clean
+
+async def _apply_env_edit(chat_id, user_id, kind, text):
+    folder = UPLOAD_BOTS_DIR / str(user_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    blocked = {k.upper() for k in BLOCKED_ENV_KEYS}
+    if kind == 'env_replace':
+        clean, skipped = ht.parse_env_text(text, blocked, TOKEN)
+        if not clean:
+            _arm_edit(user_id, kind)
+            await bot.send_message(chat_id, "❌ <b>Not saved.</b> I could not find any <code>KEY=value</code> lines. "
+                                            "Send the complete .env again, or cancel.",
+                                   reply_markup=_cancel_kb("env_menu"), parse_mode="HTML")
+            return
+        await asyncio.to_thread(ht.save_with_history, folder, '.env', ht.dump_env(clean))   # only valid, allowed keys
+        removed, added = [], list(clean)
+    else:
+        existing = _read_env_dict(user_id)
+        merged, skipped, removed, added, requested = ht.merge_env(existing, text, blocked, TOKEN)
+        if not added and not removed:
+            _arm_edit(user_id, kind)
+            await bot.send_message(chat_id, "❌ <b>Nothing changed.</b> Send lines like <code>API_KEY=abc123</code> "
+                                            "(or <code>-OLD_KEY</code> to remove one), or cancel.",
+                                   reply_markup=_cancel_kb("env_menu"), parse_mode="HTML")
+            return
+        await asyncio.to_thread(ht.save_with_history, folder, '.env', ht.dump_env(merged))
+    await _persist_now(user_id)
+    restarted = await _restart_user_scripts(user_id)
+    keys = list(_read_env_dict(user_id))
+    msg = f"🔐 <b>.env saved</b> - {len(keys)} variable(s).\n"
+    if added:
+        msg += f"✅ Set: <code>{html.escape(', '.join(added[:30]))}</code>\n"
+    if removed:
+        msg += f"🗑 Removed: <code>{html.escape(', '.join(removed))}</code>\n"
+    if skipped:
+        msg += "⚠️ Skipped: " + html.escape(", ".join(f"{k} ({why})" for k, why in skipped[:6])) + "\n"
+    msg += "🙈 Your message was deleted so nobody can read your keys."
+    if restarted:
+        msg += f"\n♻️ Restarted {restarted} running bot(s) to use the new values."
+    await bot.send_message(chat_id, msg, reply_markup=_env_keyboard(user_id), parse_mode="HTML")
+
+async def _edit_finalize(chat_id, user_id, st):
+    """All parts of the pasted text have arrived."""
+    kind, name = st['kind'], st['name']
+    for mid in st['msgs']:                           # remove the pasted code / secrets from the chat
+        await _try_delete(chat_id, mid)
+    try:
+        if kind == 'file':
+            await _apply_file_edit(chat_id, user_id, name, ht.join_parts(name, st['parts']))
+        else:
+            await _apply_env_edit(chat_id, user_id, kind, "\n".join(st['parts']))
+    except Exception as e:
+        logger.error(f"edit apply failed: {e}", exc_info=True)
+        await bot.send_message(chat_id, f"❌ Could not save: {html.escape(str(e))}", parse_mode="HTML")
+
+async def _edit_collect_later(chat_id, user_id, st):
+    try:
+        await asyncio.sleep(EDIT_COLLECT_SECONDS)
+    except asyncio.CancelledError:
+        return
+    if pending_edit.get(user_id) is not st:
+        return
+    pending_edit.pop(user_id, None)                  # take ownership: later messages are ordinary ones again
+    await _edit_finalize(chat_id, user_id, st)
+
+async def _edit_handle_text(message, st):
+    st['parts'].append(message.text or '')
+    st['msgs'].append(message.message_id)
+    st['ts'] = time.time()
+    if st.get('task'):
+        st['task'].cancel()
+    st['task'] = asyncio.create_task(_edit_collect_later(message.chat.id, message.from_user.id, st))
+
+async def _edit_handle_document(message, st):
+    document = message.document
+    if document.file_size and document.file_size > ht.MAX_EDIT_BYTES:
+        await message.answer(f"❌ Too big for editing (max {ht.MAX_EDIT_BYTES // 1000} KB). Use the normal upload for big files.")
+        return
+    stream = await bot.download(document)
+    data = stream.read() if hasattr(stream, 'read') else bytes(stream)
+    pending_edit.pop(message.from_user.id, None)
+    st['parts'] = [data.decode('utf-8', errors='replace')]
+    st['msgs'] = [message.message_id]
+    await _edit_finalize(message.chat.id, message.from_user.id, st)
+
+@dp.callback_query(F.data.startswith("ef:"))
+async def callback_edit_file(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    name = ht.resolve_file_id(UPLOAD_BOTS_DIR / str(user_id), callback.data.split(":", 1)[1])
+    if not name:
+        await callback.answer("❌ File not found.", show_alert=True)
+        return
+    await callback.answer()
+    await _begin_edit(callback.message.chat.id, user_id, name)
+
+@dp.callback_query(F.data == "ef_cancel")
+async def callback_edit_cancel(callback: types.CallbackQuery):
+    pending_edit.pop(callback.from_user.id, None)
+    await callback.answer("Cancelled")
+    try:
+        await callback.message.edit_text("❎ Edit cancelled. Nothing was changed.")
+    except Exception:
+        pass
+
+@dp.callback_query(F.data.startswith("ef_undo:"))
+async def callback_edit_undo(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    folder = UPLOAD_BOTS_DIR / str(user_id)
+    name = ht.resolve_file_id(folder, callback.data.split(":", 1)[1])
+    if not name or not await asyncio.to_thread(ht.undo_last_edit, folder, name):
+        await callback.answer("Nothing to undo.", show_alert=True)
+        return
+    await callback.answer("↩️ Previous version restored")
+    await _persist_now(user_id)
+    running = _is_running(user_id, name)
+    if running:
+        await _restart_script(user_id, name)
+    elif name == '.env':
+        await _restart_user_scripts(user_id)
+    await callback.message.answer(f"↩️ <code>{html.escape(name)}</code> is back to the previous version."
+                                  + ("\n♻️ Restarted." if running else ""),
+                                  reply_markup=_after_edit_kb(user_id, name, running), parse_mode="HTML")
+
+@dp.message(Command("edit"))
+async def cmd_edit(message: types.Message, command: CommandObject):
+    user_id = message.from_user.id
+    if user_id in banned_users or (bot_locked and user_id not in admin_ids):
+        return
+    arg = (command.args or '').strip()
+    if arg:
+        if arg == '.env':
+            await _send_env_menu(message.chat.id, user_id)
+        else:
+            await _begin_edit(message.chat.id, user_id, arg)
+        return
+    names = _editable_files(user_id)
+    if not names:
+        await message.answer("📭 You have no editable files yet. Upload a .py or .js file first.")
+        return
+    rows = [[InlineKeyboardButton(text=f"✏️ {n[:40]}", callback_data=f"ef:{ht.file_id(n)}")] for n in names[:40]]
+    rows.append([InlineKeyboardButton(text="🔐 Environment (.env)", callback_data="env_menu")])
+    await message.answer("✏️ <b>Which file do you want to edit?</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                         parse_mode="HTML")
+
+@dp.message(Command("cancel"))
+async def cmd_cancel(message: types.Message):
+    user_id = message.from_user.id
+    st = pending_edit.pop(user_id, None)
+    if st and st.get('task'):
+        st['task'].cancel()
+    pending_names.pop(user_id, None)
+    pending_fleet_token.pop(user_id, None)
+    pending_fleet_upload.pop(user_id, None)
+    await message.answer("❎ Cancelled.")
+
+# ---- environment (.env) ----
+def _mask(v):
+    return (v[:2] + '•' * min(8, max(len(v) - 2, 3))) if len(v) > 4 else '•' * 4
+
+def _env_keyboard(user_id):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👁 Show / copy .env", callback_data="env_show")],
+        [InlineKeyboardButton(text="✏️ Replace all", callback_data="env_replace"),
+         InlineKeyboardButton(text="➕ Add / change keys", callback_data="env_add")],
+        [InlineKeyboardButton(text="↩️ Undo last change", callback_data=f"ef_undo:{ht.file_id('.env')}"),
+         InlineKeyboardButton(text="🗑 Clear all", callback_data="env_clear")],
+        [InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
+         InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")]])
+
+async def _send_env_menu(chat_id, user_id):
+    env = _read_env_dict(user_id)
+    if env:
+        listing = "\n".join(f"• <code>{html.escape(k)}</code> = <code>{html.escape(_mask(v))}</code>" for k, v in list(env.items())[:40])
+    else:
+        listing = "<i>No variables yet.</i>"
+    await bot.send_message(
+        chat_id,
+        "🔐 <b>ENVIRONMENT (.env)</b>\n\nThese are given to your bots when they start. Values are hidden here.\n\n"
+        f"{listing}\n\n"
+        "<b>Show / copy</b> - see the full file, edit it anywhere, then use <b>Replace all</b>\n"
+        "<b>Add / change keys</b> - send only the lines you want to add or change (<code>-KEY</code> removes one)\n"
+        "Your message is deleted right after it is saved.",
+        reply_markup=_env_keyboard(user_id), parse_mode="HTML")
+
+@dp.callback_query(F.data == "env_menu")
+async def callback_env_menu(callback: types.CallbackQuery):
+    pending_edit.pop(callback.from_user.id, None)
+    await callback.answer()
+    await _send_env_menu(callback.message.chat.id, callback.from_user.id)
+
+@dp.message(Command("env"))
+async def cmd_env(message: types.Message):
+    await _send_env_menu(message.chat.id, message.from_user.id)
+
+@dp.callback_query(F.data == "env_show")
+async def callback_env_show(callback: types.CallbackQuery):
+    path = UPLOAD_BOTS_DIR / str(callback.from_user.id) / '.env'
+    text = path.read_text(encoding='utf-8', errors='replace') if path.is_file() else ''
+    await callback.answer()
+    if not text.strip():
+        await callback.message.answer("📭 Your .env is empty. Use <b>Add / change keys</b> to create it.", parse_mode="HTML")
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🙈 Hide now", callback_data="env_hide")]])
+    cap = f"\n\n🙈 <i>This message hides itself in {ENV_SHOW_SECONDS}s.</i>"
+    if len(html.escape(text)) <= 3300:
+        sent = await callback.message.answer(f"🔐 <b>.env</b>\n<pre>{html.escape(text)}</pre>{cap}", reply_markup=kb, parse_mode="HTML")
+    else:
+        sent = await callback.message.answer_document(FSInputFile(path, filename='env.txt'),
+                                                      caption="🔐 Your .env (hides in 90s)", reply_markup=kb)
+    asyncio.create_task(_delete_later(sent.chat.id, sent.message_id, ENV_SHOW_SECONDS))
+
+@dp.callback_query(F.data == "env_hide")
+async def callback_env_hide(callback: types.CallbackQuery):
+    await callback.answer("Hidden")
+    await _try_delete(callback.message.chat.id, callback.message.message_id)
+
+@dp.callback_query(F.data.in_({"env_replace", "env_add"}))
+async def callback_env_edit(callback: types.CallbackQuery):
+    kind = callback.data
+    _arm_edit(callback.from_user.id, kind)
+    await callback.answer()
+    if kind == 'env_replace':
+        text = ("✏️ <b>Replace the whole .env</b>\n\nSend the complete new file now - one <code>KEY=value</code> per line "
+                "(paste it as a message or send a file). Everything not in it is removed.")
+    else:
+        text = ("➕ <b>Add / change keys</b>\n\nSend only the lines to add or change:\n"
+                "<code>API_KEY=abc123\nMONGO_URL=mongodb+srv://...</code>\n"
+                "Write <code>-OLD_KEY</code> on its own line to remove a key. Everything else stays as it is.")
+    await callback.message.answer(text + "\n\n🙈 I delete your message as soon as it is saved.",
+                                  reply_markup=_cancel_kb("env_menu"), parse_mode="HTML")
+
+@dp.callback_query(F.data == "env_clear")
+async def callback_env_clear(callback: types.CallbackQuery):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🗑 Yes, delete all variables", callback_data="env_clear_yes"),
+                                                InlineKeyboardButton(text="Keep", callback_data="env_menu")]])
+    await callback.answer()
+    await callback.message.answer("⚠️ Remove <b>all</b> variables from your .env? (You can use ↩️ Undo afterwards.)",
+                                  reply_markup=kb, parse_mode="HTML")
+
+@dp.callback_query(F.data == "env_clear_yes")
+async def callback_env_clear_yes(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    folder = UPLOAD_BOTS_DIR / str(user_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(ht.save_with_history, folder, '.env', '')
+    await _persist_now(user_id)
+    restarted = await _restart_user_scripts(user_id)
+    await callback.answer("Cleared")
+    await callback.message.answer("🗑 .env cleared." + (f"\n♻️ Restarted {restarted} running bot(s)." if restarted else ""),
+                                  reply_markup=_env_keyboard(user_id))
 
 @dp.message(Command("fleetadmin"))
 async def cmd_fleetadmin(message: types.Message):
@@ -1188,6 +1584,10 @@ async def fleet_logs_callback(callback: types.CallbackQuery):
 async def handle_file_name_text(message: types.Message):
     """Customer types a file name (e.g. .env); the NEXT file they send is saved under that name."""
     user_id = message.from_user.id
+    st = _edit_state(user_id)
+    if st:
+        await _edit_handle_text(message, st)
+        return
     if user_id in pending_fleet_token:
         token = (message.text or '').strip()
         try:
@@ -1277,6 +1677,14 @@ async def handle_document(message: types.Message):
             await message.answer(f"✅ Saved <code>{html.escape(file_name)}</code> to this bot only. Restart it from /mybots to apply changes.\nDeveloped by Marvel", parse_mode="HTML")
         except FleetError as e:
             await message.answer(f"❌ {html.escape(str(e))}", parse_mode="HTML")
+        return
+    st = _edit_state(user_id)
+    if st:
+        try:
+            await _edit_handle_document(message, st)
+        except Exception as e:
+            logger.error(f"edit upload failed: {e}", exc_info=True)
+            await message.answer(f"❌ Could not read that file: {html.escape(str(e))}", parse_mode="HTML")
         return
     file_name = os.path.basename((document.file_name or '').replace('\\', '/')) or 'file'
     chosen = pending_names.pop(user_id, None)
@@ -1388,8 +1796,9 @@ async def handle_document(message: types.Message):
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="🚀 Deploy / Start", callback_data=f"deploy:{file_name}"),
                  InlineKeyboardButton(text="⭐ Add Favorite", callback_data=f"toggle_fav:{file_name}")],
-                [InlineKeyboardButton(text="ℹ️ File Info", callback_data=f"file_info:{file_name}"),
-                 InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{file_name}")],
+                [InlineKeyboardButton(text="✏️ Edit", callback_data=f"ef:{ht.file_id(file_name)}"),
+                 InlineKeyboardButton(text="ℹ️ File Info", callback_data=f"file_info:{file_name}")],
+                [InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{file_name}")],
                 [InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
                  InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
             ])
@@ -1471,23 +1880,34 @@ async def _persist_now(user_id=None):
         logger.error(f"persist_now failed: {e}")
 
 def _terminate_tree(pid, grace=3):
-    """Terminate a process and all its children, then kill whatever is still alive."""
+    """Stop a script completely: its process group, every child, and anything that ignores SIGTERM."""
+    return ht.terminate_tree(pid, grace)
+
+def _close_log(info):
+    lf = (info or {}).get('log_file')
     try:
-        parent = psutil.Process(pid)
-    except psutil.NoSuchProcess:
-        return
-    procs = parent.children(recursive=True) + [parent]
-    for p in procs:
+        if lf and not lf.closed:
+            lf.close()
+    except Exception:
+        pass
+
+async def _stop_script_fully(script_key):
+    """The one place that stops a hosted script. Returns (was_tracked, strays_killed, all_dead)."""
+    info = bot_scripts.pop(script_key, None)
+    _note_stop(script_key)
+    all_dead, strays = True, 0
+    if info:
+        _close_log(info)
+        all_dead = await asyncio.to_thread(_terminate_tree, info['process'].pid)
         try:
-            p.terminate()
-        except psutil.NoSuchProcess:
+            await asyncio.to_thread(info['process'].wait, 1)      # reap, no zombies
+        except Exception:
             pass
-    _, alive = psutil.wait_procs(procs, timeout=grace)
-    for p in alive:
-        try:
-            p.kill()
-        except psutil.NoSuchProcess:
-            pass
+    uid_s, _, file_name = script_key.partition('_')
+    folder = UPLOAD_BOTS_DIR / uid_s
+    if file_name:
+        strays = await asyncio.to_thread(ht.kill_strays, folder, file_name)
+    return bool(info), strays, all_dead
 
 def _reap_dead_scripts():
     """Drop entries of scripts that already exited/crashed so 'Start' works again."""
@@ -1506,17 +1926,8 @@ def _reap_dead_scripts():
 def _kill_orphans(file_path):
     """Kill leftover processes still running the same file (e.g. after a host restart)."""
     tracked = {i['process'].pid for i in bot_scripts.values()}
-    target = str(file_path)
-    me = os.getpid()
-    for p in psutil.process_iter(['pid', 'cmdline']):
-        try:
-            cmd = p.info.get('cmdline') or []
-            if p.info['pid'] in tracked or p.info['pid'] == me:
-                continue
-            if target in cmd:
-                _terminate_tree(p.info['pid'])
-        except Exception:
-            continue
+    file_path = Path(file_path)
+    ht.kill_strays(file_path.parent, file_path.name, exclude_pids=tracked)
 
 @dp.callback_query(F.data.startswith("run_script:"))
 async def callback_run_script(callback: types.CallbackQuery):
@@ -1584,13 +1995,7 @@ async def callback_run_script(callback: types.CallbackQuery):
 
         cmd = [sys.executable, '-u', str(file_path)] if file_ext == '.py' else ['node', str(file_path)]
         child_env = await asyncio.to_thread(_child_env, user_id)
-        process = subprocess.Popen(
-            cmd,
-            cwd=str(user_folder),
-            stdout=log_file,
-            stderr=log_file,
-            env=child_env,
-        )
+        process = ht.spawn(cmd, user_folder, log_file, child_env)
 
         bot_scripts[script_key] = {
             'process': process,
@@ -1610,14 +2015,31 @@ async def callback_run_script(callback: types.CallbackQuery):
         bot_stats['total_runs'] = bot_stats.get('total_runs', 0) + 1
         _bg(persist.mark_running, script_key, user_id, file_name)
 
+        # a script that dies within a couple of seconds did not really start: say so, with the reason
+        await asyncio.sleep(2.5)
+        if process.poll() is not None:
+            _close_log(bot_scripts.pop(script_key, None))
+            _bg(persist.clear_running, script_key)
+            tail = html.escape(_tail_log(user_folder, file_name, 15))
+            await callback.message.answer(
+                f"❌ <b>{html.escape(file_name)}</b> stopped right after starting (exit code {process.returncode}).\n\n"
+                + (f"<pre>{tail}</pre>\n" if tail else "")
+                + "Fix it with ✏️ Edit, then start it again.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="✏️ Edit", callback_data=f"ef:{ht.file_id(file_name)}"),
+                     InlineKeyboardButton(text="📋 Full output", callback_data=f"view_log:{file_name}")]]),
+                parse_mode="HTML")
+            return
+
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🛑 Stop Script", callback_data=f"stop_script:{script_key}")],
-            [InlineKeyboardButton(text="📋 View Output", callback_data=f"view_log:{file_name}")],
+            [InlineKeyboardButton(text="📋 View Output", callback_data=f"view_log:{file_name}"),
+             InlineKeyboardButton(text="✏️ Edit", callback_data=f"ef:{ht.file_id(file_name)}")],
             [InlineKeyboardButton(text="📁 My Files", callback_data="check_files"),
              InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")]
         ])
         await callback.message.answer(
-            f"✅ <b>{file_name}</b> started! (PID: {process.pid})",
+            f"✅ <b>{html.escape(file_name)}</b> is running (PID {process.pid}).",
             reply_markup=keyboard, parse_mode="HTML")
         db_warning = customers.pop_error(user_id)
         if db_warning:
@@ -1677,30 +2099,26 @@ async def callback_view_log(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("stop_script:"))
 async def callback_stop_script(callback: types.CallbackQuery):
     script_key = callback.data.split(":", 1)[1]
-    
-    if script_key not in bot_scripts:
-        await callback.answer("❌ Script not found or already stopped!", show_alert=True)
-        return
-    if bot_scripts[script_key].get('script_owner_id') != callback.from_user.id and callback.from_user.id not in admin_ids:
+    owner = bot_scripts.get(script_key, {}).get('script_owner_id')
+    if owner is None:                      # not tracked (e.g. a leftover after a host restart): owner is in the key
+        owner_s = script_key.partition('_')[0]
+        owner = int(owner_s) if owner_s.isdigit() else None
+    if owner is None or (owner != callback.from_user.id and callback.from_user.id not in admin_ids):
         await callback.answer("❌ This script belongs to another user.", show_alert=True)
         return
-    
-    try:
-        script_info = bot_scripts[script_key]
-        process = script_info['process']
-        log_file = script_info.get('log_file')
-        
-        if log_file and not log_file.closed:
-            log_file.close()
-        
-        _note_stop(script_key)
-        await asyncio.to_thread(_terminate_tree, process.pid)
 
-        bot_scripts.pop(script_key, None)
-        
-        await callback.answer("✅ Script stopped successfully!", show_alert=True)
-        
-        if callback.from_user.id in admin_ids:
+    try:
+        await callback.answer("⏳ Stopping...")
+        tracked, strays, all_dead = await _stop_script_fully(script_key)
+        if not tracked and not strays:
+            note = "ℹ️ It was not running."
+        elif not all_dead:
+            note = "⚠️ Stopped, but a process refused to die. Press Stop again."
+        else:
+            note = "✅ Stopped completely." + (f" Also cleaned up {strays} leftover process(es)." if strays else "")
+        await callback.message.answer(note)
+
+        if callback.from_user.id in admin_ids and owner != callback.from_user.id:
             await callback.message.edit_text("🛑 Script stopped!", parse_mode="HTML")
         else:
             await callback_check_files(callback)
@@ -1849,15 +2267,7 @@ async def callback_delete_file(callback: types.CallbackQuery):
     
     try:
         script_key = f"{user_id}_{file_name}"
-        if script_key in bot_scripts:
-            info = bot_scripts.get(script_key)
-            lf = info.get('log_file') if info else None
-            if lf and not lf.closed:
-                lf.close()
-            _note_stop(script_key)
-            await asyncio.to_thread(_terminate_tree, info['process'].pid)
-            bot_scripts.pop(script_key, None)
-        await asyncio.to_thread(_kill_orphans, file_path)
+        await _stop_script_fully(script_key)
         staged.get(user_id, []) and file_name in staged[user_id] and staged[user_id].remove(file_name)
         if file_path.exists():
             file_path.unlink()
@@ -2857,17 +3267,19 @@ def _stop_script(key):
     if not info:
         return False
     _note_stop(key)
-    try:
-        lf = info.get('log_file')
-        if lf and not lf.closed:
-            lf.close()
-        parent = psutil.Process(info['process'].pid)
-        for ch in parent.children(recursive=True):
-            ch.terminate()
-        parent.terminate()
-    except Exception:
-        pass
+    _close_log(info)
     bot_scripts.pop(key, None)
+    uid_s, _, file_name = key.partition('_')
+
+    def _kill():
+        ht.terminate_tree(info['process'].pid)
+        try:
+            info['process'].wait(1)
+        except Exception:
+            pass
+        if file_name:
+            ht.kill_strays(UPLOAD_BOTS_DIR / uid_s, file_name)
+    _bg(_kill)             # admin panel call is synchronous: do the (slow) kill off the event loop
     return True
 
 def _db(sql, params=()):
@@ -3220,12 +3632,7 @@ def _ensure_dependencies(folder):
         logger.error(f"_ensure_dependencies failed: {e}")
 
 async def _stop_for_restart(script_key):
-    info = bot_scripts.pop(script_key, None)
-    if info:
-        lf = info.get('log_file')
-        if lf and not lf.closed:
-            lf.close()
-        await asyncio.to_thread(_terminate_tree, info['process'].pid)
+    await _stop_script_fully(script_key)
 
 async def _restart_script(user_id, file_name):
     await _stop_for_restart(f"{user_id}_{file_name}")
@@ -3401,8 +3808,9 @@ def _term_build(user_id, text):
 async def _run_terminal(user_id, text):
     folder, argv, changes_files = _term_build(user_id, text)
     env = await asyncio.to_thread(_child_env, user_id)
-    proc = await asyncio.create_subprocess_exec(*argv, cwd=str(folder), env=env,
-                                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    proc = await asyncio.create_subprocess_exec(*argv, cwd=str(folder), env=env, stdin=asyncio.subprocess.DEVNULL,
+                                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                                                start_new_session=(os.name != 'nt'))
     try:
         data, _ = await asyncio.wait_for(proc.communicate(), timeout=TERM_TIMEOUT)
         out = data.decode(errors='replace')
@@ -3589,14 +3997,18 @@ async def _start_script_headless(user_id, file_name):
         await asyncio.to_thread(_kill_orphans, file_path)
         cmd = [sys.executable, '-u', str(file_path)] if ext == '.py' else ['node', str(file_path)]
         child_env = await asyncio.to_thread(_child_env, user_id)
-        process = subprocess.Popen(cmd, cwd=str(user_folder), stdout=log_file, stderr=log_file,
-                                   env=child_env)
+        process = ht.spawn(cmd, user_folder, log_file, child_env)
         bot_scripts[script_key] = {
             'process': process, 'file_name': file_name, 'script_owner_id': user_id,
             'start_time': datetime.now(), 'user_folder': str(user_folder), 'type': ext[1:],
             'log_file': log_file,
         }
         _bg(persist.mark_running, script_key, user_id, file_name)
+        await asyncio.sleep(2.5)                 # did it survive start-up?
+        if process.poll() is not None:
+            _close_log(bot_scripts.pop(script_key, None))
+            _bg(persist.clear_running, script_key)
+            return False
         return True
     except Exception as e:
         logger.error(f"Auto-start of {script_key} failed: {e}")
@@ -3770,6 +4182,12 @@ async def main():
     async def _graceful_shutdown():
         logger.info("Shutdown signal received - saving data to cloud storage...")
         await asyncio.to_thread(persist.flush)
+        # stop every hosted script cleanly (their "running" marks stay saved, so they start again after the restart)
+        for info in list(bot_scripts.values()):
+            try:
+                await asyncio.to_thread(_terminate_tree, info['process'].pid, 2)
+            except Exception as e:
+                logger.warning(f"Could not stop a script on shutdown: {e}")
         try:
             await asyncio.to_thread(fleet.close)
         except Exception as e:
